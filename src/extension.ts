@@ -1,40 +1,76 @@
 import * as vscode from 'vscode';
 import { SidebarWebviewProvider, errorMessage } from './ui/sidebarProvider';
-import { generateProjectContext, generateProjectStructureOnly, getRootFolderList } from './exporter/contextExporter';
+import {
+    generateSmartContext,
+    generateProjectStructureOnly,
+    generateRequestedFilesContext,
+    getRootFolderList,
+    formatTokenCount
+} from './exporter/contextExporter';
 import { parseAndApplyAiResponse } from './patcher/aiPatcher';
 
 export function activate(context: vscode.ExtensionContext) {
-    // Register Sidebar Provider
     const sidebarProvider = new SidebarWebviewProvider(context.extensionUri);
     context.subscriptions.push(
         vscode.window.registerWebviewViewProvider(SidebarWebviewProvider.viewType, sidebarProvider)
     );
 
-    // Command 1: Copy Full Context with QuickPick Folder Selection
     const copyContextDisposable = vscode.commands.registerCommand('aiDiffAssistant.copyContext', async () => {
         const rootPath = await resolveWorkspaceRoot();
         if (!rootPath) return;
 
         try {
             const includedFolders = await pickFolders(rootPath);
-            if (includedFolders === undefined) return; // user cancelled
+            if (includedFolders === undefined) return;
 
-            const contextText = await generateProjectContext(rootPath, includedFolders);
+            const { context: contextText, summary } = await generateSmartContext(rootPath, {
+                mode: 'full',
+                selectedPaths: includedFolders,
+                compressCode: true,
+                includeDependencies: true,
+                includeLineNumbers: false,
+                includeSystemPrompt: true
+            });
             await vscode.env.clipboard.writeText(contextText);
-            vscode.window.showInformationMessage('ساختار و کانتکست پروژه با موفقیت در کلیپ‌بورد کپی شد!');
+            vscode.window.showInformationMessage(
+                `کانتکست بهینه پروژه کپی شد! (~${formatTokenCount(summary.totalTokens)} توکن — ${summary.savedPercentage}% صرفه‌جویی)`
+            );
         } catch (err: unknown) {
             vscode.window.showErrorMessage(`خطا در کپی کانتکست: ${errorMessage(err)}`);
         }
     });
 
-    // Command 2: Copy Structure Only
+    const copyRepoMapDisposable = vscode.commands.registerCommand('aiDiffAssistant.copyRepoMap', async () => {
+        const rootPath = await resolveWorkspaceRoot();
+        if (!rootPath) return;
+
+        try {
+            const includedFolders = await pickFolders(rootPath);
+            if (includedFolders === undefined) return;
+
+            const { context: repoMapText, summary } = await generateSmartContext(rootPath, {
+                mode: 'skeleton',
+                selectedPaths: includedFolders,
+                compressCode: true,
+                includeLineNumbers: false,
+                includeSystemPrompt: true
+            });
+            await vscode.env.clipboard.writeText(repoMapText);
+            vscode.window.showInformationMessage(
+                `اسکلت معماری پروژه (Repo Map) در کلیپ‌بورد کپی شد! (~${formatTokenCount(summary.totalTokens)} توکن — ${summary.savedPercentage}% کاهش حجم)`
+            );
+        } catch (err: unknown) {
+            vscode.window.showErrorMessage(`خطا در کپی اسکلت پروژه: ${errorMessage(err)}`);
+        }
+    });
+
     const copyStructureDisposable = vscode.commands.registerCommand('aiDiffAssistant.copyStructure', async () => {
         const rootPath = await resolveWorkspaceRoot();
         if (!rootPath) return;
 
         try {
             const includedFolders = await pickFolders(rootPath);
-            if (includedFolders === undefined) return; // user cancelled
+            if (includedFolders === undefined) return;
 
             const structureText = await generateProjectStructureOnly(rootPath, includedFolders);
             await vscode.env.clipboard.writeText(structureText);
@@ -44,7 +80,6 @@ export function activate(context: vscode.ExtensionContext) {
         }
     });
 
-    // Command 3: Apply Patch from Clipboard
     const applyPatchDisposable = vscode.commands.registerCommand('aiDiffAssistant.applyPatch', async () => {
         const rootPath = await resolveWorkspaceRoot();
         if (!rootPath) return;
@@ -55,7 +90,20 @@ export function activate(context: vscode.ExtensionContext) {
             return;
         }
 
-        const { successCount, errors, patchedFiles } = await parseAndApplyAiResponse(clipboardText, rootPath);
+        const { successCount, errors, patchedFiles, neededFiles } = await parseAndApplyAiResponse(clipboardText, rootPath);
+
+        if (neededFiles.length > 0 && successCount === 0) {
+            const { context: neededContext, totalTokens, fileCount } = await generateRequestedFilesContext(
+                rootPath,
+                neededFiles,
+                true
+            );
+            await vscode.env.clipboard.writeText(neededContext);
+            vscode.window.showInformationMessage(
+                `🔍 فقط سورس کامل ${fileCount} فایل درخواستی هوش مصنوعی (~${formatTokenCount(totalTokens)} توکن) در کلیپ‌بورد کپی شد!`
+            );
+            return;
+        }
 
         if (patchedFiles.length > 0) {
             sidebarProvider.addPatchedFiles(patchedFiles);
@@ -70,20 +118,16 @@ export function activate(context: vscode.ExtensionContext) {
         }
     });
 
-    context.subscriptions.push(copyContextDisposable, copyStructureDisposable, applyPatchDisposable);
+    context.subscriptions.push(
+        copyContextDisposable,
+        copyRepoMapDisposable,
+        copyStructureDisposable,
+        applyPatchDisposable
+    );
 }
 
 export function deactivate() {}
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-/**
- * Returns the workspace root path to operate on. When more than one workspace
- * folder is open (multi-root), prompts the user to pick one. Returns undefined
- * (after notifying) when there's nothing open or the user cancels.
- */
 async function resolveWorkspaceRoot(): Promise<string | undefined> {
     const folders = vscode.workspace.workspaceFolders;
     if (!folders || folders.length === 0) {
@@ -95,18 +139,12 @@ async function resolveWorkspaceRoot(): Promise<string | undefined> {
         return folders[0].uri.fsPath;
     }
 
-    // Multi-root: let the user choose which folder to target.
     const picked = await vscode.window.showWorkspaceFolderPick({
         placeHolder: 'پروژه‌ای که می‌خواهید عملیات روی آن انجام شود را انتخاب کنید:'
     });
     return picked?.uri.fsPath;
 }
 
-/**
- * Shows a multi-select QuickPick of the root-level folders.
- * - Returns the list of selected folder names (possibly empty).
- * - Returns `undefined` when the user dismisses the QuickPick.
- */
 async function pickFolders(rootPath: string): Promise<string[] | undefined> {
     const rootFolders = await getRootFolderList(rootPath);
     if (rootFolders.length === 0) {
@@ -114,8 +152,6 @@ async function pickFolders(rootPath: string): Promise<string[] | undefined> {
     }
 
     const selected = await vscode.window.showQuickPick(
-        // Use the standard `description` field to carry the folder name — no
-        // custom (non-typed) properties on the QuickPickItem.
         rootFolders.map(f => ({ label: `📁 ${f}`, description: f })),
         {
             canPickMany: true,

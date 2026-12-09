@@ -2,7 +2,7 @@
   "name": "not-ai-coder",
   "displayName": "Not AI Coder",
   "description": "Not AI Coder — VS Code extension for efficient AI playground prompt workflow & incremental diff patching.",
-  "version": "0.0.13",
+  "version": "0.1.0",
   "publisher": "mamadfakoor",
   "license": "MIT",
   "engines": {
@@ -13,6 +13,7 @@
   ],
   "activationEvents": [
     "onCommand:aiDiffAssistant.copyContext",
+    "onCommand:aiDiffAssistant.copyRepoMap",
     "onCommand:aiDiffAssistant.copyStructure",
     "onCommand:aiDiffAssistant.applyPatch"
   ],
@@ -21,7 +22,11 @@
     "commands": [
       {
         "command": "aiDiffAssistant.copyContext",
-        "title": "Not AI Coder: Copy Project Context & System Prompt"
+        "title": "Not AI Coder: Copy Smart Hybrid Project Context"
+      },
+      {
+        "command": "aiDiffAssistant.copyRepoMap",
+        "title": "Not AI Coder: Copy Project Skeleton (Repo Map - Low Token)"
       },
       {
         "command": "aiDiffAssistant.copyStructure",

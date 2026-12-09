@@ -1,12 +1,13 @@
+
 import * as vscode from 'vscode';
 import * as path from 'path';
 import * as fs from 'fs';
+import { parseAiNeededFiles } from '../exporter/tokenOptimizer';
 
 export interface CodeBlockPatch {
     filePath: string;
     content: string;
     isNewFile: boolean;
-    /** در صورت وجود، پچ به‌صورت SEARCH/REPLACE اعمال می‌شود (فرمت اصلی). */
     searchReplaceEdits?: SearchReplaceEdit[];
 }
 
@@ -41,21 +42,11 @@ function sanitizeLinePrefix(line: string): string {
     return line.replace(/^\s*\d+\s*\|\s?/, '');
 }
 
-// ---------------------------------------------------------------------------
-// SEARCH/REPLACE (فرمت اصلی پچ — مشابه Aider)
-// ---------------------------------------------------------------------------
-
 export interface SearchReplaceEdit {
-    /** کد قدیمی که باید در فایل پیدا شود (خالی = افزودن به انتهای فایل) */
     search: string;
-    /** کد جدید جایگزین */
     replace: string;
 }
 
-/**
- * پیش‌وند شماره خط (مثل «12 | ») تنها زمانی حذف می‌شود که «همه» خطوط غیرخالی
- * آن را داشته باشند — تا کد واقعی که اتفاقاً با عدد و خط شروع می‌شود خراب نشود.
- */
 function stripLineNumberPrefixesIfPresent(lines: string[]): string[] {
     const nonEmpty = lines.filter(l => l.trim() !== '');
     if (nonEmpty.length > 0 && nonEmpty.every(l => /^\s*\d+\s*\|/.test(l))) {
@@ -68,7 +59,6 @@ function searchReplaceRegex(): RegExp {
     return /<{5,}[ \t]*SEARCH[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*={5,}[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*>{5,}[ \t]*REPLACE/g;
 }
 
-/** استخراج تمام بلاک‌های SEARCH/REPLACE از یک متن و حذف آن‌ها از متن باقی‌مانده. */
 function parseSearchReplace(text: string): { edits: SearchReplaceEdit[]; rest: string } {
     const edits: SearchReplaceEdit[] = [];
     const rest = text.replace(searchReplaceRegex(), (_m, search: string, replace: string) => {
@@ -86,7 +76,6 @@ function leadingWhitespace(line: string): string {
     return m ? m[0] : '';
 }
 
-/** اختلاف تورفتگی خط اولِ تطبیق‌یافته را به تمام خطوط کد جدید اعمال می‌کند. */
 function shiftIndent(lines: string[], delta: number): string[] {
     if (delta === 0) return lines;
     return lines.map(l => {
@@ -172,8 +161,6 @@ function isMetadataMarker(line: string): boolean {
     return m !== null && m.type === 'file' && !m.startLine;
 }
 
-
-
 function parseLineOperations(lines: string[]): LineOperation[] {
     const ops: LineOperation[] = [];
     let i = 0;
@@ -208,17 +195,13 @@ function parseLineOperations(lines: string[]): LineOperation[] {
     return ops;
 }
 
-// FILE: src/patcher/aiPatcher.ts
-
 function applyLineOperations(currentLines: string[], ops: LineOperation[]): string[] {
     const result = [...currentLines];
 
-    // مرتب‌سازی معکوس: اعمال تغییرات از پایین‌ترین خط به بالاترین خط
     ops.sort((a, b) => {
         if (b.startLine !== a.startLine) {
             return b.startLine - a.startLine;
         }
-        // اگر در یک خط هم Insert و هم Replace بود، اول Insert اعمال شود
         if (a.type === 'insert_after' && b.type !== 'insert_after') return -1;
         if (b.type === 'insert_after' && a.type !== 'insert_after') return 1;
         return 0;
@@ -232,30 +215,20 @@ function applyLineOperations(currentLines: string[], ops: LineOperation[]): stri
                 const deleteCount = Math.min(result.length - startIdx, endIdx - startIdx + 1);
                 result.splice(startIdx, deleteCount);
             }
-        } 
-        else if (op.type === 'replace') {
-            // تمام عملیات‌ها با شماره خط «فایل اصلی» کار می‌کنند؛ اعمال معکوس
-            // (از پایین به بالا) تضمین می‌کند شماره خطوط عملیات‌های قبلی معتبر بماند.
+        } else if (op.type === 'replace') {
             const startIdx = Math.max(0, op.startLine - 1);
             const endIdx = Math.max(startIdx, op.endLine - 1);
 
             if (startIdx < result.length) {
                 const deleteCount = Math.min(result.length - startIdx, endIdx - startIdx + 1);
-                // حذف دقیق بازه مشخص شده و جایگزینی کد جدید
                 result.splice(startIdx, deleteCount, ...op.lines);
             } else {
                 result.push(...op.lines);
             }
-        }
-        else if (op.type === 'insert_after') {
-            // برای INSERT_AFTER: تضمین ۱۰۰٪ عدم حذف حتی یک خط (deleteCount = 0)
-            // خط 0 یعنی ابتدای فایل (ایندکس 0)
-            // خط 321 یعنی بعد از خط 321 (ایندکس 321)
+        } else if (op.type === 'insert_after') {
             const insertIdx = op.startLine === 0 ? 0 : Math.min(result.length, op.startLine);
             result.splice(insertIdx, 0, ...op.lines);
-        } 
-        else if (op.type === 'insert_before') {
-            // برای INSERT_BEFORE: درج دقیقاً قبل از خط اعلام شده
+        } else if (op.type === 'insert_before') {
             const insertIdx = Math.max(0, Math.min(result.length, op.startLine - 1));
             result.splice(insertIdx, 0, ...op.lines);
         }
@@ -267,7 +240,6 @@ function applyLineOperations(currentLines: string[], ops: LineOperation[]): stri
 function extractCodeBlocks(text: string): CodeBlockPatch[] {
     const blocks: CodeBlockPatch[] = [];
 
-    // ۱. بررسی با مارک‌داون ```
     const blockRegex = /```(?:[a-zA-Z0-9_-]+)?\r?\n([\s\S]*?)```/g;
     let match: RegExpExecArray | null;
 
@@ -280,7 +252,6 @@ function extractCodeBlocks(text: string): CodeBlockPatch[] {
         if (edits.length > 0) {
             blocks.push({ filePath, content: '', isNewFile, searchReplaceEdits: edits });
         } else {
-            // حذف خطوط خالی انتهایی (artifact نیولاین پایانی بلوک مارک‌داون)
             const contentLines = code.split(/\r?\n/);
             while (contentLines.length > 0 && contentLines[contentLines.length - 1].trim() === '') {
                 contentLines.pop();
@@ -289,14 +260,12 @@ function extractCodeBlocks(text: string): CodeBlockPatch[] {
         }
     }
 
-    // ۲. بررسی متن خام پلی‌گراند (بدون ```)
     if (blocks.length === 0) {
         const lines = text.split(/\r?\n/);
         let currentPath = '';
         let currentIsNew = false;
         let currentLines: string[] = [];
         let pendingEdits: SearchReplaceEdit[] = [];
-        // حالت جمع‌آوری محتوای SEARCH/REPLACE در متن خام
         let srMode: 'none' | 'search' | 'replace' = 'none';
         let searchBuf: string[] = [];
         let replaceBuf: string[] = [];
@@ -357,8 +326,6 @@ function extractCodeBlocks(text: string): CodeBlockPatch[] {
                 continue;
             }
 
-            // خطوط قبل از اولین مارکر FILE توضیحات مدل هستند و بخشی از هیچ
-            // فایلی نمی‌شوند (رفع باگ ورود متن اضافی به بلوک اول).
             if (!currentPath) continue;
 
             currentLines.push(line);
@@ -380,10 +347,6 @@ function detectFilePathInBlock(code: string): string {
     return '';
 }
 
-// ---------------------------------------------------------------------------
-// اجرای ویرایش‌های SEARCH/REPLACE روی محتوای فایل
-// ---------------------------------------------------------------------------
-
 interface SearchReplaceResult {
     appliedCount: number;
     errors: string[];
@@ -398,7 +361,6 @@ function applySearchReplaceToContent(originalContent: string, edits: SearchRepla
     for (let i = 0; i < edits.length; i++) {
         const edit = edits[i];
 
-        // SEARCH خالی = افزودن به انتهای فایل
         if (edit.search.trim() === '') {
             content = content.replace(/\s*$/, '') + '\n' + edit.replace.replace(/^\n+/, '');
             appliedCount++;
@@ -419,7 +381,6 @@ function applySearchReplaceToContent(originalContent: string, edits: SearchRepla
         const replaceLines = edit.replace.split(/\r?\n/);
         const contentLines = content.split(/\r?\n/);
 
-        // گام ۱: تطبیق دقیق (خط به خط)
         let exactStart = -1;
         let exactCount = 0;
         for (let s = 0; s <= contentLines.length - searchLines.length; s++) {
@@ -447,7 +408,6 @@ function applySearchReplaceToContent(originalContent: string, edits: SearchRepla
         if (exactCount === 1) {
             matchStart = exactStart;
         } else {
-            // گام ۲: تطبیق فازی — بی‌توجه به فاصله‌ها و تورفتگی (whitespace-insensitive)
             let fuzzyCount = 0;
             for (let s = 0; s <= contentLines.length - searchLines.length; s++) {
                 let ok = true;
@@ -471,13 +431,12 @@ function applySearchReplaceToContent(originalContent: string, edits: SearchRepla
         }
 
         if (matchStart < 0) {
-            errors.push(`بلاک SEARCH شماره ${i + 1} در فایل پیدا نشد (احتمالاً کد قبلاً تغییر کرده). اولین خط SEARCH: «${searchLines[0].trim().slice(0, 80)}»`);
+            errors.push(`بلاک SEARCH شماره i+1درفایلپیدانشد(احتمالاًکدقبلاًتغییرکرده).اولینخطSEARCH:«{searchLines[0].trim().slice(0, 80)}»`);
             continue;
         }
 
         let newLines = replaceLines;
         if (fuzzy) {
-            // حفظ تورفتگی واقعی فایل: اختلاف تورفتگی خط اول جبران می‌شود
             const delta = (searchLines[0].trim() !== '' && contentLines[matchStart].trim() !== '')
                 ? leadingWhitespace(contentLines[matchStart]).length - leadingWhitespace(searchLines[0]).length
                 : 0;
@@ -501,7 +460,6 @@ async function applySearchReplacePatch(
     const fileExists = fs.existsSync(filePath);
 
     if (isNewFile) {
-        // برای فایل جدید، فقط بخش‌های REPLACE به‌عنوان محتوای کامل فایل نوشته می‌شوند
         const fullContent = edits.map(e => e.replace).join('\n');
         await writeFullFile(filePath, fullContent);
         return { applied: true, errors };
@@ -514,7 +472,7 @@ async function applySearchReplacePatch(
 
     let content = '';
     try {
-        content = fs.readFileSync(filePath, 'utf-8');
+        content = readCurrentFileOrEditorText(filePath);
     } catch {
         content = '';
     }
@@ -532,15 +490,23 @@ async function applySearchReplacePatch(
 export async function parseAndApplyAiResponse(
     aiResponse: string,
     workspaceRoot: string
-): Promise<{ successCount: number; errors: string[]; patchedFiles: string[] }> {
-    const blocks = extractCodeBlocks(aiResponse);
+): Promise<{ successCount: number; errors: string[]; patchedFiles: string[]; neededFiles: string[] }> {
+    const neededRaw = parseAiNeededFiles(aiResponse);
+    const resolvedNeededFiles = resolveRequestedFilesInWorkspace(workspaceRoot, neededRaw);
+
+    const blocks = extractCodeBlocks(aiResponse).filter(b => {
+        return !/(?:\bNEED_FILES\b|\bREQUEST_FILES\b)\s*:/i.test(b.content);
+    });
     const errors: string[] = [];
     const patchedSet = new Set<string>();
     let successCount = 0;
 
     if (blocks.length === 0) {
+        if (resolvedNeededFiles.length > 0) {
+            return { successCount: 0, errors: [], patchedFiles: [], neededFiles: resolvedNeededFiles };
+        }
         errors.push('هیچ دستور تغییر یا فایلی در متن ورودی یافت نشد!');
-        return { successCount: 0, errors, patchedFiles: [] };
+        return { successCount: 0, errors, patchedFiles: [], neededFiles: [] };
     }
 
     for (const block of blocks) {
@@ -587,7 +553,42 @@ export async function parseAndApplyAiResponse(
         }
     }
 
-    return { successCount, errors, patchedFiles: Array.from(patchedSet) };
+    return {
+        successCount,
+        errors,
+        patchedFiles: Array.from(patchedSet),
+        neededFiles: resolvedNeededFiles
+    };
+}
+
+function readCurrentFileOrEditorText(filePath: string): string {
+    const targetUriPath = vscode.Uri.file(filePath).fsPath;
+    const openDoc = vscode.workspace.textDocuments.find(doc =>
+        process.platform === 'win32'
+            ? doc.uri.fsPath.toLowerCase() === targetUriPath.toLowerCase()
+            : doc.uri.fsPath === targetUriPath
+    );
+    if (openDoc) {
+        return openDoc.getText();
+    }
+    return fs.readFileSync(filePath, 'utf-8');
+}
+
+function resolveRequestedFilesInWorkspace(workspaceRoot: string, requestedPaths: string[]): string[] {
+    if (requestedPaths.length === 0) return [];
+    const resolved: string[] = [];
+
+    for (const reqPath of requestedPaths) {
+        const cleanRel = sanitizeFilePath(reqPath).replace(/\\/g, '/').replace(/^\/+/, '');
+        if (!cleanRel) continue;
+
+        const absCandidate = path.resolve(workspaceRoot, cleanRel);
+        if (isInsideWorkspace(absCandidate, workspaceRoot) && fs.existsSync(absCandidate) && fs.statSync(absCandidate).isFile()) {
+            resolved.push(path.relative(workspaceRoot, absCandidate).replace(/\\/g, '/'));
+        }
+    }
+
+    return Array.from(new Set(resolved));
 }
 
 function isInsideWorkspace(targetPath: string, workspaceRoot: string): boolean {
@@ -613,7 +614,7 @@ async function applyPatchToFile(filePath: string, patchContent: string, isNewFil
 
     let currentContent = '';
     try {
-        currentContent = fs.readFileSync(filePath, 'utf-8');
+        currentContent = readCurrentFileOrEditorText(filePath);
     } catch {
         currentContent = '';
     }
@@ -651,7 +652,6 @@ async function writeFullFile(filePath: string, content: string): Promise<void> {
     const doc = await vscode.workspace.openTextDocument(uri);
     if (doc.getText() === content) return;
 
-    // ۱. باز کردن فایل در تب ادیتور تا کاربر تغییرات را ببیند
     await vscode.window.showTextDocument(doc, { preview: false, preserveFocus: false });
 
     const fullRange = doc.lineCount === 0
@@ -660,7 +660,6 @@ async function writeFullFile(filePath: string, content: string): Promise<void> {
 
     const edit = new vscode.WorkspaceEdit();
     edit.replace(uri, fullRange, content);
-    
-    // ۲. اعمال ادیت در حافظه بدون ذخیره خودکار (تا خودتان بتوانید Review کرده و با Ctrl+S سیو کنید)
+
     await vscode.workspace.applyEdit(edit);
 }
