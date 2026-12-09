@@ -1,8 +1,5 @@
 # ⚡ Not AI Coder
 
-<p align="center">
-  <img src="https://raw.githubusercontent.com/mamadfakoor/ai-code-diff-assistant/main/icon.png" alt="Not AI Coder" width="128" height="128">
-</p>
 
 <p align="center">
   <strong>پل ارتباطی بین AI Playgroundها و کد واقعی پروژه شما در VS Code</strong>
